@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inventory</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:480px;font:18px Arial,sans-serif;background:#c9d4ee;color:#222}
+.row{display:flex;gap:4px;padding:3px;align-items:center}
+input,select,button{font:inherit;padding:6px;border:1px solid #667;min-width:0}
+input,select{background:#fff}
+button{background:#dde4f5}
+.grow{flex:1}
+#title{background:#d9925f;color:#fff;padding:6px;font-size:21px}
+#code{background:#e8df8a}
+#qty{width:60px}
+#totals{background:#1e88e5;color:#fff;padding:7px}
+#info{background:#c62f35;color:#fff;padding:7px;min-height:92px;white-space:pre-line;font-weight:bold}
+#info.ok{background:#2e7d32}
+table{width:100%;border-collapse:collapse;background:#fff;font-size:15px}
+th,td{border:1px solid #99a;padding:6px;text-align:left;word-break:break-all}
+th{background:#dde4f5}
+tr.sel td{background:#ffe9a8}
+#status{font-size:13px;padding:4px}
+.cam{background:#dde4f5;border:1px solid #667;padding:6px}
+</style>
+</head>
+<body>
+<div class="row"><span id="title">5.Inventory/</span>
+  <select id="mode" class="grow"><option value="auto">Auto Save On Scan</option><option value="manual">Enter Qty</option></select>
+  <button id="close">Close</button></div>
+<div class="row">User:<select id="user" class="grow"><option value="">Select user</option></select></div>
+<div class="row"><button id="newbin">New Bin</button><input id="bin" class="grow"><button id="cambin">📷</button>
+  <button id="del">Delete</button><button id="save">Save</button></div>
+<div class="row">Barcode:<input id="code" class="grow" autocomplete="off"><button id="camcode">📷</button>Qty.<input id="qty" type="number" value="1" disabled></div>
+<div id="reader" hidden></div><button id="stop" hidden>Stop camera</button>
+<div id="totals">Loading items…</div>
+<div id="info"></div>
+<table><thead><tr><th>ItemCode</th><th>Barcode</th><th>Qty</th></tr></thead><tbody id="list"></tbody></table>
+<div id="status"></div>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+const API = 'PASTE-YOUR-WEB-APP-URL-HERE';
+let key = localStorage.getItem('key') || prompt('Access code') || '';
+localStorage.setItem('key', key);
+// talks to the Google Sheet
+const run = (ok, fail) => new Proxy({}, { get: (_, name) => {
+  if (name === 'withSuccessHandler') return f => run(f, fail);
+  if (name === 'withFailureHandler') return f => run(ok, f);
+  return data => fetch(API, { method: 'POST', body: JSON.stringify({ key: key, fn: name, data: data }) })
+    .then(r => r.json())
+    .then(r => {
+      if (r.error) { if (r.error === 'Wrong access code') localStorage.removeItem('key'); throw new Error(r.error); }
+      ok(r.data);
+    }).catch(e => fail(e));
+} });
+const google = { script: { run: run() } };
+const $ = id => document.getElementById(id);
+let loaded = false, items = new Map(), scans = [], store = '', bin = '', selected = '', pending = null;
+const queue = []; let busy = false;
+
+$('code').disabled = true;
+google.script.run.withFailureHandler(e => $('totals').textContent = 'LOAD ERROR: ' + e.message)
+  .withSuccessHandler(d => {
+    store = d.store; scans = d.scans;
+    d.items.forEach(r => items.set(r[1].toUpperCase(), { item: r[0], code: r[1], desc: r[2], price: r[3] }));
+    loaded = true; $('code').disabled = false;
+    d.users.forEach(u => $('user').add(new Option(u, u)));
+    let last = '';
+    try { last = localStorage.getItem('user') || ''; } catch (e) {}
+    if (d.users.includes(last)) $('user').value = last;
+    $('status').textContent = items.size + ' items loaded';
+    draw(); $($('user').value ? 'bin' : 'user').focus();
+  }).getData();
+
+function info(ref, price, desc, ok) {
+  $('info').className = ok ? 'ok' : '';
+  $('info').textContent = 'Item Reference: ' + ref + ', S.Price: ' + price.toFixed(3) + '\nDescription: ' + desc;
+}
+
+function draw() {
+  if (!loaded) return; // keep the Loading or error message
+  const sum = a => a.reduce((t, s) => t + s.qty, 0);
+  const mine = scans.filter(s => s.bin === bin);
+  $('totals').textContent = store + ' Total Qty: ' + sum(scans) + ', Bin Qty: ' + sum(mine);
+  const g = new Map();
+  mine.forEach(s => { const x = g.get(s.code) || { item: s.item, qty: 0 }; x.qty += s.qty; g.set(s.code, x); });
+  $('list').textContent = '';
+  [...g].reverse().forEach(([code, x]) => {
+    const tr = $('list').insertRow();
+    [x.item, code, x.qty].forEach(v => tr.insertCell().textContent = v);
+    if (code === selected) tr.className = 'sel';
+    tr.onclick = () => { selected = code; draw(); };
+  });
+}
+
+function send() {
+  if (busy) return;
+  if (!queue.length) { $('status').textContent = 'All saved ✓'; return; }
+  busy = true;
+  $('status').textContent = 'Saving ' + queue.length + '…';
+  const [fn, data] = queue[0];
+  google.script.run
+    .withSuccessHandler(() => { queue.shift(); busy = false; send(); })
+    .withFailureHandler(e => {
+      $('status').textContent = 'NOT SAVED, retrying: ' + e.message;
+      setTimeout(() => { busy = false; send(); }, 5000);
+    })[fn](data);
+}
+
+function setBin() {
+  const v = $('bin').value.trim().toUpperCase();
+  if (v !== bin) { bin = v; selected = ''; pending = null; }
+  draw();
+}
+
+function scan() {
+  setBin();
+  const code = $('code').value.trim();
+  if (!code) return;
+  if (!$('user').value.trim()) { alert('Select your name first'); $('user').focus(); return; }
+  if (!bin) { alert('Scan the bin first'); $('bin').focus(); return; }
+  const it = items.get(code.toUpperCase());
+  $('code').value = '';
+  if (!it) {
+    pending = null;
+    info(code, 0, 'ITEM MASTER NOT FOUND', false);
+    if (navigator.vibrate) navigator.vibrate(300);
+    return;
+  }
+  info(it.item, it.price, it.desc, true);
+  pending = it; selected = it.code;
+  if ($('mode').value === 'auto') save(); else $('qty').select();
+}
+
+function save() {
+  if (!pending) return;
+  const qty = Number($('qty').value);
+  if (!Number.isInteger(qty) || qty === 0) { alert('Enter a whole number'); return; }
+  const s = { id: Date.now() + '-' + Math.random().toString(36).slice(2), bin: bin, code: pending.code, item: pending.item, qty: qty, user: $('user').value.trim() };
+  scans.push(s); queue.push(['addScan', s]);
+  pending = null; $('qty').value = 1; $('code').focus();
+  draw(); send();
+}
+
+const onEnter = (id, fn) => $(id).addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); fn(); }
+});
+$('user').onchange = () => { try { localStorage.setItem('user', $('user').value.trim()); } catch (e) {} };
+onEnter('bin', () => { setBin(); $('code').focus(); });
+onEnter('code', scan);
+onEnter('qty', save);
+$('bin').onchange = setBin;
+$('save').onclick = save;
+
+// live camera scanner
+let cam = null, target = '', last = '', seen = 0;
+async function stopCam() {
+  if (!cam) return;
+  const c = cam; cam = null;
+  try { await c.stop(); c.clear(); } catch (e) {}
+  $('reader').hidden = $('stop').hidden = true;
+}
+async function openCam(id) {
+  if (!loaded) return;
+  if (id === 'code' && (!$('user').value || !$('bin').value.trim())) { alert('Select user and scan the bin first'); return; }
+  await stopCam();
+  target = id; last = '';
+  $('reader').hidden = $('stop').hidden = false;
+  cam = new Html5Qrcode('reader', { experimentalFeatures: { useBarCodeDetectorIfSupported: true }, verbose: false });
+  try {
+    await cam.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 280, height: 130 } }, onRead);
+  } catch (e) {
+    cam = null; $('reader').hidden = $('stop').hidden = true;
+    alert('Camera not opened. Allow camera permission. ' + e);
+  }
+}
+function onRead(text) {
+  if (!cam) return;
+  const now = Date.now();
+  // a barcode counts again only after it has left the view for 1.5 seconds
+  const repeat = text === last && now - seen < 1500;
+  last = text; seen = now;
+  if (repeat) return;
+  if (navigator.vibrate) navigator.vibrate(80);
+  $(target).value = text;
+  if (target === 'bin') { setBin(); stopCam(); return; }
+  if ($('mode').value === 'manual') stopCam();
+  scan();
+}
+$('cambin').onclick = () => openCam('bin');
+$('camcode').onclick = () => openCam('code');
+$('stop').onclick = stopCam;
+$('mode').onchange = () => { $('qty').disabled = $('mode').value === 'auto'; $('qty').value = 1; $('code').focus(); };
+$('newbin').onclick = $('close').onclick = () => {
+  $('bin').value = ''; $('info').textContent = ''; $('info').className = ''; setBin(); $('bin').focus();
+};
+$('del').onclick = () => {
+  if (!selected) { alert('Tap an item in the list first'); return; }
+  if (!confirm('Delete ' + selected + ' from bin ' + bin + '?')) return;
+  scans = scans.filter(s => !(s.bin === bin && s.code === selected));
+  queue.push(['removeItem', { bin: bin, code: selected }]);
+  selected = ''; draw(); send();
+};
+</script>
+</body>
+</html>
